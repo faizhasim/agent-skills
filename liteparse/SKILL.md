@@ -5,7 +5,7 @@ description: Use for OCR and layout-aware extraction from scanned or image-only 
 
 # LiteParse — local OCR and layout-aware parsing
 
-LiteParse is a local document parser with its own OCR, table and layout models (OCRia-nano-1). CPU only, no network at parse time, about 0.7 s per page on an M1. It parses PDFs, DOCX, XLSX, PPTX and images into Markdown with headings, tables and reading order — which is why it beats plain text OCR on forms where field order carries the meaning.
+LiteParse is a local document parser with its own OCR, table and layout models (OCRia-nano-1). CPU only, no network at parse time, about 0.3 s per A4 page at 200 dpi on an M1. PDFs and images parse natively; DOCX, XLSX and PPTX go through LibreOffice, and fail with `Error: conversion error: LibreOffice is not installed` when it is absent. Output is Markdown with headings, tables and reading order — which is why it beats plain text OCR on forms where field order carries the meaning.
 
 ## Install and verify
 
@@ -51,7 +51,19 @@ Stdout is the Markdown. That one command covers the usual case; add flags only f
 
 Done when the output carries the document's identifying fields in a readable order — issuer, dates, amounts, names — and every figure you intend to quote appears exactly once. Read the text; a non-empty exit is not the bar.
 
+Markdown mode also deletes repeated page bands — see **Multi-page statement** before trusting a multi-page result.
+
 ## Branches and failure modes
+
+**Multi-page statement.** Markdown output strips lines that repeat at the same position on consecutive pages, treating them as running headers and footers. On documents whose pages share a layout — statements, invoices, letters, forms — that is body text: a two-page scan here came back as 10 bytes of whitespace, another lost its issuer, date and closing balance, both with exit 0. Keep the bands whenever a source has more than one page and repeated rows:
+
+```bash
+lit parse statement.pdf --format markdown --ocr-backend ocria-nano --keep-headers-footers
+```
+
+Leave the flag off only when footers and page numbers are noise you want gone. Exit status does not reveal the loss: cross-check `--format text` (page-delimited, never stripped) or `--format json` and compare the page count plus one known figure. `lit batch-parse` inherits the same stripping, since it renders the same way.
+
+**Office formats.** `lit parse report.docx` shells out to LibreOffice and fails with `Error: conversion error: LibreOffice is not installed.` when it is missing (macOS: `brew install --cask libreoffice`). PDFs and images need nothing beyond the model.
 
 **Locked PDF.** LiteParse needs the password; it never derives one, and exits 1 with `Error: PDF error: password required` when it is missing. Validate a candidate with a library first (`qpdf --check --password=…`, pdfjs, pypdf) so a wrong password does not masquerade as a broken file, then:
 
@@ -65,13 +77,13 @@ lit parse locked.pdf --password '<password>' --format markdown
 
 **Born-digital PDF.** Use `pdftotext -layout` instead. It keeps every line (vendor footers, page numbers) that a layout model may drop or reflow, and it is far cheaper.
 
-**Long or damaged file.** On `lit parse`: `-o out.md` writes the result and leaves progress on stderr; `--max-pages`, `--dpi` (250 with ocria-nano, else 150) and `--image-mode` (`off`, `placeholder`, `embed`) bound the work. `--continue-on-page-error` keeps a page-level extraction error from voiding the run, but flags it only in JSON output — with `--format markdown` the page is simply absent and the exit status can still be 0, so compare page count against the source instead of trusting either.
+**Long or damaged file.** On `lit parse`: `-o out.md` writes the result and leaves progress on stderr; `--max-pages`, `--dpi` (250 with ocria-nano, else 150) and `--image-mode` (`off`, `placeholder`, `embed`) bound the work — though `--image-mode` only reaches inline raster art, so on a full-page scan all three values give identical output; `--extract-images` is what surfaces bytes. `--continue-on-page-error` keeps a page-level extraction error from voiding the run, but flags it only in JSON output — with `--format markdown` the page is simply absent and the exit status can still be 0, so compare page count against the source instead of trusting either.
 
-**Many files.** `lit batch-parse <INPUT_DIR> <OUTPUT_DIR>` — two positional directories, so there is no `-o` and no `--continue-on-page-error`. `--recursive` and `--extension pdf` choose the set; `--format` defaults to `text`, so pass `--format markdown`. Batch also takes `--max-pages`, `--dpi`, `--password`, `--ocr-backend` and `--num-workers`.
+**Many files.** `lit batch-parse <INPUT_DIR> <OUTPUT_DIR>` — two positional directories, so there is no `-o` and no `--continue-on-page-error`. `--recursive` and `--extension pdf` choose the set; `--format` defaults to `text`, so pass `--format markdown`. Batch also takes `--max-pages`, `--dpi`, `--password`, `--ocr-backend` and `--num-workers`. It writes one output per input, named after the input, keeps going past a file that fails to open, and ends with `batch complete: N succeeded, M failed`; it exits 1 when M is non-zero, so check that line rather than assuming a full run.
 
 ## Scale and cost
 
-Roughly 0.7 s per page and 130–750 MB RSS per document, so a 40-page scan is tens of seconds, not minutes.
+Measured on an M1 at 200 dpi: 0.56 s wall for two A4 pages, 503 MB peak RSS, model load included. Budget 0.3–0.7 s per page and up to ~750 MB, so a 40-page scan is tens of seconds, not minutes.
 
 ## Related tools
 
