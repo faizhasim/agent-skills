@@ -65,7 +65,9 @@ lit parse locked.pdf --password '<password>' --format markdown
 
 **Born-digital PDF.** Use `pdftotext -layout` instead. It keeps every line (vendor footers, page numbers) that a layout model may drop or reflow, and it is far cheaper.
 
-**Batch.** `--continue-on-page-error` keeps one bad page from voiding the file; `-o out.md` writes the result and leaves progress on stderr; `--max-pages`, `--dpi` (250 with ocria-nano, else 150) and `--image-mode` cover the rest. Check the exit code, not just the output size. For many files prefer `lit batch-parse` over one `lit parse` per file.
+**Long or damaged file.** On `lit parse`: `-o out.md` writes the result and leaves progress on stderr, `--continue-on-page-error` keeps one bad page from voiding the run, and `--max-pages`, `--dpi` (250 with ocria-nano, else 150) and `--image-mode` (`off`, `placeholder`, `embed`) cover the rest. Check the output, not just the exit code.
+
+**Many files.** `lit batch-parse <INPUT_DIR> <OUTPUT_DIR>` — two positional directories, so there is no `-o` and no `--continue-on-page-error`; one output lands per input. `--recursive` and `--extension pdf` choose the set, and `--format` still defaults to `text`, so pass `--format markdown`. The per-file flags above that batch also accepts are `--max-pages`, `--dpi`, `--password` and `--ocr-backend`.
 
 ## Scale and cost
 
