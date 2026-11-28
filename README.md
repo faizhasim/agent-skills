@@ -24,6 +24,7 @@ Each skill is installed by name, so repeat the command with a different `--skill
 <skill>/SKILL.md              one directory per skill, at the repository root
 scripts/validate-skills.py    frontmatter and layout check
 .github/workflows/validate.yml
+.github/ISSUE_TEMPLATE/      skill request and skill bug forms
 CONTRIBUTING.md               the skill contract and review process
 LICENSE
 ```
