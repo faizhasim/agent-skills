@@ -1,61 +1,73 @@
 ---
 name: liteparse
-description: Use this skill when a PDF (or docx/xlsx/image) is a scan and needs OCR or layout-aware extraction into Markdown, when a PDF is password-protected and needs a password passed to a parser, or when reconstructing tables and reading order from image-only pages. Covers LiteParse's `lit` CLI with the OCRia-nano-1 OCR/table model, including its install, model pull, and failure modes.
+description: OCR and layout-aware text extraction for scanned PDFs using the local `lit` (LiteParse) CLI and its OCRia-nano-1 model. Use whenever a PDF or image has no text layer — photographed or scanned pages, faxes, receipts, statutory forms, medical certificates, exam certificates — whenever Tesseract OCR output is garbled, whenever tables or reading order must be recovered from image-only pages, or whenever a password-protected PDF must be parsed and the password has to be supplied. Reach for this before reporting a scanned document as unreadable.
 ---
 
 # LiteParse — local OCR and layout-aware parsing
 
-LiteParse (`lit`) is a local document parser with its own small OCR + table/layout model, OCRia-nano-1. CPU only, no cloud calls, no GPU: roughly 0.7 s per page on an M1. It turns scanned PDFs, DOCX, XLSX and images into Markdown with headings, pipe/HTML tables, and reading order.
+LiteParse (`lit`) is a local document parser with its own OCR, table and layout models (OCRia-nano-1). CPU only, no network at parse time, about 0.7 s per page on an M1. It turns scanned PDFs, DOCX, XLSX and images into Markdown with headings, tables and reading order — which is why it beats plain text OCR on forms where field order carries the meaning.
 
-Reach for it when a PDF has **no text layer** (`pdftotext` returns nothing) or when OCR quality from Tesseract is visibly poor on printed forms and stamps. Do not use it for born-digital PDFs — `pdftotext -layout` keeps every line; the layout model may reflow or drop footers.
+## Install and verify
 
-## Install
+Check PATH first: the Nix/mise setup in these dotfiles already provides `lit`, and reinstalling it only risks a second, divergent copy.
 
 ```bash
-# nixpkgs ships liteparse for Linux only, so macOS takes the PyPI wheel via uv
-uv tool install liteparse          # puts `lit` in ~/.local/bin (uv tool dir --bin)
+command -v lit && lit --version && lit models list
+```
+
+Done when `lit --version` prints a 2.x version and `lit models list` names `ocria-nano`. If either fails, install it once:
+
+```bash
+# Where dotfiles declare it (home-manager/mise.nix lists pypi:liteparse),
+# `mise install` is the whole step — the config lives in the Nix store.
+mise install && mise which lit
+
+# Self-managed mise without that declaration:
+mise use -g pypi:liteparse@2.21.4
+
+# No mise at all: uv is the next-best pin. nixpkgs ships liteparse, but only
+# for Linux (meta.platforms), so darwin always takes the wheel.
+uv tool install liteparse          # shim lands in $(uv tool dir --bin), usually ~/.local/bin
+
 lit models pull ocria-nano         # ~75 MB: OCRia models + ONNX Runtime, one-time
-lit models list                    # shows ocria-nano@<version> and its path
 ```
 
-Model and runtime land in `~/.cache/liteparse/models`; override with `LITEPARSE_MODEL_DIR`. `lit models pull` always re-downloads, so check `lit models list` first in scripts.
+`lit models pull` re-downloads every time it runs, so guard it with `lit models list` in scripts. Models and runtime cache in `~/.cache/liteparse/models`; point `LITEPARSE_MODEL_DIR` elsewhere to move them.
 
-## Parse
+## Parse a scan
 
 ```bash
-# Scanned PDF -> Markdown (the usual case)
 lit parse scan.pdf --format markdown --ocr-backend ocria-nano --num-workers 4
-
-# Encrypted PDF: lit never guesses passwords
-lit parse locked.pdf --password '<password>' --format markdown
-
-# Bundled Tesseract engine instead of OCRia
-lit parse scan.pdf --ocr-backend tesseract
-
-# Born-digital PDF: text layer only, no OCR
-lit parse digital.pdf --no-ocr
-
-# Keep page-level failures from aborting a batch
-lit parse big-scan.pdf --continue-on-page-error -o out.md
-
-# Also useful: is this file hard enough to need OCR?
-lit is-complex scan.pdf
 ```
 
-`-o <file>` writes the result and leaves only progress lines on stderr; without it the Markdown goes to stdout. `--extract-images --image-output-dir <dir>` writes embedded images instead of `![](img_pN_M.png)` placeholders. `--max-pages`, `--dpi` (default 250 with ocria-nano, else 150), `--ocr-language`, and `--keep-headers-footers` cover the rest.
+Stdout is the Markdown. That one command covers the usual case; add flags only for the branches below.
 
-PDFs, DOCX, XLSX, PPTX and images are all accepted input.
+Done when the output carries the document's identifying fields in a readable order — issuer, dates, amounts, names — and every figure you intend to quote appears exactly once. Read the text; a non-empty exit is not the bar.
 
-## Failure modes worth knowing
+## Branches
 
-- **Password required**: `lit` exits 1 with `Error: PDF error: password required`. Wrong passwords and unreadable pages exit 1 the same way — always check the exit code, and validate passwords first with a library (`qpdf --check`, pdfjs, pypdf) so you pass only a password that really opens the file.
-- **Repetition storm**: security printing (guilloche patterns, microtext watermark bands on certificates, share certificates, exam slips) can make the model emit the watermark hundreds of times as one unbroken run, burying the real content. Treat output dominated by 30+ character whitespace-free tokens as garbage and fall back to `ocrmypdf`/Tesseract, which are more conservative there.
-- **No decryption**: LiteParse reads a password you give it; it never derives one, and it cannot repair a broken xref stream. Decrypt with `qpdf --password=... --decrypt` first if the file is damaged.
-- **Table fidelity**: tables come out as pipe or HTML tables. Wide financial statements are usually readable but keep column headers merged — verify amounts against the source page before trusting a reconciliation.
+**Locked PDF.** LiteParse needs the password; it never derives one, and exits 1 with `Error: PDF error: password required` when it is missing. Validate a candidate with a library first (`qpdf --check --password=…`, pdfjs, pypdf) so a wrong password does not masquerade as a broken file, then:
+
+```bash
+lit parse locked.pdf --password '<password>' --format markdown
+```
+
+**Password unknown.** Recover it, then pass it: Malaysian bank, insurer, EPF and telco statements use predictable patterns (DOB+IC, account last4). `qpdf --password='' --decrypt` fails on real passwords — an empty result means the file is genuinely locked, not owner-only.
+
+**Repetition storm.** Security printing — guilloche patterns, microtext watermark bands on certificates and exam slips — can make the model emit the same background band hundreds of times as one unbroken run, burying the real content. Check before trusting output: if more than ~15% of characters sit inside whitespace-free tokens longer than 30 characters, the page is a storm; fall back to `ocrmypdf`/Tesseract, which are conservative there.
+
+**Born-digital PDF.** Use `pdftotext -layout` instead. It keeps every line (vendor footers, page numbers) that a layout model may drop or reflow, and it is far cheaper.
+
+**Batch.** `--continue-on-page-error` keeps one bad page from voiding the file; `-o out.md` writes the result and leaves progress lines on stderr; `--max-pages`, `--dpi` (250 with ocria-nano, else 150) and `--image-mode` cover the rest. Check the exit code, not just the file size.
+
+## Scale and cost
+
+Roughly 0.7 s per page and 130–750 MB RSS per document, so a 40-page scan is tens of seconds, not minutes. Model load is per process: parse many files with `lit batch-parse` rather than one `lit parse` per file when throughput matters.
 
 ## Related tools
 
-- `pdftotext -layout` (poppler) — best for born-digital PDFs; complete, cheap, no hallucinated structure.
-- `ocrmypdf` — rewrites a scan as a searchable PDF/A-3b; use when the archived artifact itself must carry a text layer.
-- `tesseract` / `pytesseract` — conservative fallback; worse on forms, still sane on dense type.
-- `qpdf` — decrypt, linearize, split, merge; run it before `lit` on locked files when you want a reusable plaintext copy.
+- `pdftotext -layout` — born-digital PDFs; complete and cheap.
+- `ocrmypdf` — rewrites a scan as searchable PDF/A-3b; use when the archived artifact itself must carry a text layer.
+- `tesseract` / `pytesseract` — conservative fallback; worse on forms, sane on dense type.
+- `qpdf` — decrypt, split, merge, linearize.
+- Merging, splitting, rotating, watermarking, creating or form-filling PDFs: that is the `pdf` skill, not this one.
