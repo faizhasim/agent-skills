@@ -61,7 +61,7 @@ Markdown mode also deletes repeated page bands — see **Multi-page statement** 
 lit parse statement.pdf --format markdown --ocr-backend ocria-nano --keep-headers-footers
 ```
 
-Leave the flag off only when footers and page numbers are noise you want gone. Exit status does not reveal the loss: cross-check `--format text` (page-delimited, never stripped) or `--format json` and compare the page count plus one known figure. `lit batch-parse` inherits the same stripping, since it renders the same way.
+Leave the flag off only when footers and page numbers are noise you want gone. Exit status does not reveal the loss: cross-check `--format text` (page-delimited, never stripped) or `--format json` and compare the page count plus one known figure. `lit batch-parse` renders the same way but has no such flag — passing `--keep-headers-footers` to it is a usage error (exit 2) — so it always strips.
 
 **Office formats.** `lit parse report.docx` shells out to LibreOffice and fails with `Error: conversion error: LibreOffice is not installed.` when it is missing (macOS: `brew install --cask libreoffice`). PDFs and images need nothing beyond the model.
 
@@ -79,7 +79,7 @@ lit parse locked.pdf --password '<password>' --format markdown
 
 **Long or damaged file.** On `lit parse`: `-o out.md` writes the result and leaves progress on stderr; `--max-pages`, `--dpi` (250 with ocria-nano, else 150) and `--image-mode` (`off`, `placeholder`, `embed`) bound the work — though `--image-mode` only reaches inline raster art, so on a full-page scan all three values give identical output; `--extract-images` is what surfaces bytes. `--continue-on-page-error` keeps a page-level extraction error from voiding the run, but flags it only in JSON output — with `--format markdown` the page is simply absent and the exit status can still be 0, so compare page count against the source instead of trusting either.
 
-**Many files.** `lit batch-parse <INPUT_DIR> <OUTPUT_DIR>` — two positional directories, so there is no `-o` and no `--continue-on-page-error`. `--recursive` and `--extension pdf` choose the set; `--format` defaults to `text`, so pass `--format markdown`. Batch also takes `--max-pages`, `--dpi`, `--password`, `--ocr-backend` and `--num-workers`. It writes one output per input, named after the input, keeps going past a file that fails to open, and ends with `batch complete: N succeeded, M failed`; it exits 1 when M is non-zero, so check that line rather than assuming a full run.
+**Many files.** `lit batch-parse <INPUT_DIR> <OUTPUT_DIR>` — two positional directories, so there is no `-o` and no `--continue-on-page-error`. `--recursive` and `--extension pdf` choose the set; `--format` defaults to `text`, so pass `--format markdown`. Batch also takes `--max-pages`, `--dpi`, `--password`, `--ocr-backend` and `--num-workers`. It writes one output per input, named after the input, keeps going past a file that fails to open, and ends with `batch complete: N succeeded, M failed`; it exits 1 when M is non-zero, so check that line rather than assuming a full run. Batch cannot keep page bands, so when a set of statements needs its repeated header and footer rows, loop `lit parse --keep-headers-footers` per file instead.
 
 ## Scale and cost
 
