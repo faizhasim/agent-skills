@@ -2,26 +2,39 @@
 
 Personal agent skills for [the `skills` CLI](https://github.com/vercel-labs/skills) (`pnpm dlx skills add`), consumed by OpenCode/OMP on my machines.
 
-## Skills
-
-| Skill | What it covers |
-|---|---|
-| `liteparse` | Local OCR + layout-aware parsing with LiteParse (`lit`) and the OCRia-nano-1 model: install, model pull, CLI usage, scanned-PDF failure modes |
-
 ## Install
 
 ```bash
 pnpm dlx skills add faizhasim/agent-skills --skill liteparse -g -y --agent opencode
 ```
 
+Each skill is installed by name, so repeat the command with a different `--skill` for each one.
+
 `setup-post-nix.sh skills` installs whatever `scripts/agent-skills.tsv` declares.
 
-## Add a skill
+## Skills
 
-One directory per skill at the repository root, with a `SKILL.md` carrying `name` and `description` frontmatter:
+| Skill | What it covers |
+|---|---|
+| `liteparse` | Local OCR and layout-aware parsing with the `lit` (LiteParse) CLI and its OCRia-nano-1 model. Trigger it when a PDF or image has no text layer (scans, photos, faxes, receipts, certificates), when Tesseract output is garbled, when tables or reading order must be recovered from image-only pages, or when a password-protected PDF must be parsed. |
+
+## Repository layout
 
 ```
-<skill-name>/SKILL.md
+<skill>/SKILL.md              one directory per skill, at the repository root
+scripts/validate-skills.py    frontmatter and layout check
+.github/workflows/validate.yml
+CONTRIBUTING.md               the skill contract and review process
+LICENSE
 ```
 
-Keep each skill self-contained (no imports from other skills). The `description` is the trigger text — say what the skill does and when to use it.
+## Adding a skill
+
+Create `my-skill/SKILL.md`; the directory name must equal the frontmatter `name`.
+`name` is lowercase and hyphenated, `description` is the trigger text — what the skill does and when to use it.
+Run `python3 scripts/validate-skills.py` before you push.
+The full contract, commit convention and review expectations are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

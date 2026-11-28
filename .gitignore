@@ -1,0 +1,23 @@
+# macOS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local agent + skill installs
+.agents/
+.claude/
+.opencode/
+.local/
+
+# Runtime artifacts from trying a skill out
+node_modules/
+*.log
+.env
+.env.*
+!.env.example
+
+# Python (scripts/validator)
+__pycache__/
+*.pyc
+.venv/

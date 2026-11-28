@@ -1,0 +1,38 @@
+name: Skill request
+description: Propose a new skill, or a capability an existing skill should cover.
+title: '[skill] '
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One skill per task domain. If an existing skill is close but not enough, say which one and what is missing.
+  - type: input
+    id: domain
+    attributes:
+      label: Domain and task
+      description: The task area, and the specific job an agent should be able to do.
+      placeholder: PDF forms — fill and flatten a statutory form
+    validations:
+      required: true
+  - type: textarea
+    id: capability
+    attributes:
+      label: What an agent must be able to do
+      description: The concrete operations, commands, or decisions the skill should enable.
+    validations:
+      required: true
+  - type: textarea
+    id: success
+    attributes:
+      label: How you would recognise success
+      description: The observable result that means the skill worked — output shape, artifact, fields present.
+    validations:
+      required: false
+  - type: textarea
+    id: existing
+    attributes:
+      label: Existing tools and docs
+      description: Tools, CLIs, or documentation the skill should be based on. Links preferred.
+    validations:
+      required: false

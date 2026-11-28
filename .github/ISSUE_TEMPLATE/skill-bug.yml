@@ -1,0 +1,58 @@
+name: Skill bug
+description: A skill did not trigger when it should have, or gave wrong instructions when it did.
+title: '[bug] '
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The transcript is the useful part. Paste the lines where the agent chose not to load the skill, or followed it into a failure.
+  - type: dropdown
+    id: skill
+    attributes:
+      label: Skill
+      description: The skill involved. Pick `other` if it is not listed, and name it under "What happened".
+      options:
+        - liteparse
+        - other
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Agent and host
+      options:
+        - opencode
+        - claude-code
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: asked
+    attributes:
+      label: What you asked
+      description: The prompt, or the part of it that mattered.
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What the agent did, including which skill it loaded if any.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: What the correct behaviour looks like.
+    validations:
+      required: false
+  - type: textarea
+    id: transcript
+    attributes:
+      label: Relevant transcript lines
+      description: Paste them inside a fenced block (triple backticks). Trim to the turn that went wrong.
+      render: shell
+    validations:
+      required: false
