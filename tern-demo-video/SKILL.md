@@ -52,7 +52,7 @@ first question is answered.
 
    ```bash
    python3 scripts/tern-demo.py start \
-     --name "<name>" --out "<out>" --cwd "<cwd>" --size 1920x1080 --json
+     --name "<name>" --out "<out>" --cwd "<cwd>" --size "<size>" --json
    ```
 
    Done when JSON has `"ok": true` and `"recording": true`. Keep its

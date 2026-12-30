@@ -587,7 +587,7 @@ def cmd_finish(args) -> int:
     if still.returncode != 0 or not poster.exists():
         warnings.append(f"poster still failed: {(still.stderr or still.stdout or '').strip()}")
 
-    sheet = out_dir / f"{name}.sheet.png"
+    sheet: Path | None = out_dir / f"{name}.sheet.png"
     if final_duration > 0.2:
         rate = 4.0 / max(final_duration, 0.4)
         sheet_filter = f"fps={rate:.4f},scale=640:-2,tile=2x2:padding=6:margin=6"
@@ -598,9 +598,9 @@ def cmd_finish(args) -> int:
         )
         if sheet_proc.returncode != 0 or not sheet.exists():
             warnings.append(f"contact sheet failed: {(sheet_proc.stderr or '').strip()}")
-            sheet = Path("")
+            sheet = None
     else:
-        sheet = Path("")
+        sheet = None
 
     embed = out_dir / "embed.md"
     poster_name = poster.name if poster.exists() else ""
@@ -611,7 +611,7 @@ def cmd_finish(args) -> int:
     ]
     if poster.exists():
         lines.append(f"- Poster: [{poster.name}]({poster.name})")
-    if sheet and sheet.exists():
+    if sheet is not None and sheet.exists():
         lines.append(f"- Contact sheet: [{sheet.name}]({sheet.name})")
     lines += [
         "",
@@ -647,7 +647,7 @@ def cmd_finish(args) -> int:
         "name": name,
         "video": str(video),
         "poster": str(poster) if poster.exists() else None,
-        "sheet": str(sheet) if str(sheet) and sheet.exists() else None,
+        "sheet": str(sheet) if sheet is not None and sheet.exists() else None,
         "embed": str(embed),
         "width": width,
         "height": height,
@@ -662,7 +662,7 @@ def cmd_finish(args) -> int:
         print(f"Video: {video} ({width}x{height}, {final_duration:.1f}s, {size_bytes / 1024:.0f} KB)")
         if poster.exists():
             print(f"Poster: {poster}")
-        if sheet and sheet.exists():
+        if sheet is not None and sheet.exists():
             print(f"Sheet: {sheet}")
         print(f"Embed notes: {embed}")
         for warning in warnings:
