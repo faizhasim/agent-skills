@@ -17,6 +17,7 @@ Each skill is installed by name, so repeat the command with a different `--skill
 | Skill | What it covers |
 |---|---|
 | `liteparse` | Local OCR and layout-aware parsing with the `lit` (LiteParse) CLI and its OCRia-nano-1 model. Trigger it when a PDF or image has no text layer (scans, photos, faxes, receipts, certificates), when Tesseract output is garbled, when tables or reading order must be recovered from image-only pages, or when a password-protected PDF must be parsed. |
+| `tern-demo-video` | Explicit human-in-the-loop terminal demo capture with the `tern` CLI: opens an isolated Nord-themed Tern window, records the user's live demo, then renders a flat 16:9 MP4 for Slack/Confluence/MkDocs plus poster, contact sheet, and embed snippets. |
 
 ## Repository layout
 

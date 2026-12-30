@@ -1,0 +1,49 @@
+@import "dark-nord";
+
+:root {
+  color-scheme: dark;
+
+  --tv-bg: #2e3440;
+  --tv-fg: #e5e9f0;
+  --tv-cur: #e5e9f0;
+  --tv-cur-ink: #2e3440;
+
+  --ansi0: #2e3440;
+  --ansi1: #bf616a;
+  --ansi2: #a3be8c;
+  --ansi3: #ebcb8b;
+  --ansi4: #81a1c1;
+  --ansi5: #b48ead;
+  --ansi6: #88c0d0;
+  --ansi7: #e5e9f0;
+  --ansi8: #4c566a;
+  --ansi9: #bf616a;
+  --ansi10: #a3be8c;
+  --ansi11: #ebcb8b;
+  --ansi12: #81a1c1;
+  --ansi13: #b48ead;
+  --ansi14: #88c0d0;
+  --ansi15: #8fbcbb;
+
+  --bg-1: #3b4252;
+  --bg-4: #3b4252;
+  --bg-5: #434c5e;
+  --bg-6: #434c5e;
+
+  --t1: #eceff4;
+  --t2: #d8dee9;
+  --t3: #d8dee9;
+  --t4: #d8dee9;
+  --accent: #81a1c1;
+  --ok: #a3be8c;
+  --bad: #bf616a;
+  --warn: #ebcb8b;
+
+  --tk-comment: #4c566a;
+  --tk-keyword: #b48ead;
+  --tk-string: #a3be8c;
+  --tk-number: #d08770;
+  --tk-function: #81a1c1;
+  --tk-type: #88c0d0;
+  --tk-constant: #ebcb8b;
+}
