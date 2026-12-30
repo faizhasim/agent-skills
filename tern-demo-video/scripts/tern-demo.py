@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""Capture a Nord-themed Tern terminal demo and render sharing-ready artefacts.
+
+Subcommands:
+    check                         verify tern / ffmpeg / needed Tern verbs
+    start --name NAME ...         open an isolated Tern window and start recording
+    finish --state FILE           stop, render MP4 + poster + contact sheet + embed.md
+    cancel --state FILE           stop and discard an in-progress capture
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+NORD_ASSET = SKILL_ROOT / "assets" / "nord.css"
+THEME_NAME = "stylix-nord"
+SIZES = {"1920x1080": (1920, 1080), "1280x720": (1280, 720)}
+FPS = 30
+
+
+def eprint(*args):
+    print(*args, file=sys.stderr)
+
+
+def find_tern() -> str:
+    tern = shutil.which("tern")
+    if tern:
+        return tern
+    mac = Path("/Applications/Tern.app/Contents/MacOS/tern")
+    if mac.exists():
+        return str(mac)
+    raise RuntimeError("tern CLI not found on PATH (install Tern desktop, 1.0.6+)")
+
+
+def find_ffmpeg() -> str:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found on PATH")
+    return ffmpeg
+
+
+def user_config_dir() -> Path:
+    if os.environ.get("TERN_CONFIG_DIR"):
+        return Path(os.environ["TERN_CONFIG_DIR"]).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Tern"
+    for candidate in (
+        Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "tern",
+        Path.home() / ".local" / "share" / "tern",
+    ):
+        if candidate.exists():
+            return candidate
+    return Path.home() / ".config" / "tern"
+
+
+def state_root() -> Path:
+    if os.environ.get("TERN_DEMO_STATE_DIR"):
+        return Path(os.environ["TERN_DEMO_STATE_DIR"]).expanduser()
+    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "tern-demo-video"
+
+
+def current_state_path() -> Path:
+    return state_root() / "current.json"
+
+
+def run(cmd, *, env=None, timeout=120, check=True, text=True):
+    proc = subprocess.run(
+        [str(c) for c in cmd],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        timeout=timeout,
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {detail}")
+    return proc
+
+
+def ctl(ep: str | Path, line: str, *, timeout: int = 30):
+    """Send one raw ctl line; return its JSON reply."""
+    tern = find_tern()
+    try:
+        proc = subprocess.run(
+            [tern, "ctl", "--control", str(ep), line],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"tern ctl timed out ({line})") from exc
+    out = (proc.stdout or "").strip()
+    data = None
+    if out:
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            for row in reversed(out.splitlines()):
+                row = row.strip()
+                if row.startswith("{"):
+                    try:
+                        data = json.loads(row)
+                        break
+                    except json.JSONDecodeError:
+                        pass
+    if data is None:
+        err = (proc.stderr or "").strip()
+        raise RuntimeError(f"tern ctl {line!r} returned no JSON: {err or out}")
+    return data
+
+
+def wait_for_state(ep: Path, deadline: float = 20.0):
+    start = time.monotonic()
+    last_err = None
+    while time.monotonic() - start < deadline:
+        try:
+            state = ctl(ep, "state", timeout=5)
+            if state.get("ok"):
+                return state
+        except Exception as exc:  # socket not up yet
+            last_err = exc
+        time.sleep(0.2)
+    raise RuntimeError(f"Tern window did not become ready on {ep}: {last_err}")
+
+
+def wait_for_prompt(ep: Path, deadline: float = 10.0):
+    start = time.monotonic()
+    while time.monotonic() - start < deadline:
+        state = ctl(ep, "state", timeout=5)
+        focused = state.get("focused") or {}
+        if focused.get("prompt"):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def seed_config(work: Path) -> Path:
+    """Copy the user's Tern settings/themes, add Nord, and return config dir."""
+    config = work / "config"
+    themes = config / "themes"
+    themes.mkdir(parents=True, exist_ok=True)
+    source = user_config_dir()
+    settings: dict = {}
+    src_settings = source / "settings.json"
+    if src_settings.exists():
+        try:
+            settings = json.loads(src_settings.read_text(encoding="utf-8"))
+        except Exception:
+            settings = {}
+    src_themes = source / "themes"
+    if src_themes.is_dir():
+        try:
+            shutil.copytree(src_themes, themes, dirs_exist_ok=True)
+        except Exception:
+            pass
+    # Nord is the house style: keep an existing stylix-nord, otherwise bundle ours.
+    if not (themes / f"{THEME_NAME}.css").exists():
+        shutil.copyfile(NORD_ASSET, themes / f"{THEME_NAME}.css")
+    settings["theme"] = "Dark"
+    settings["theme_dark"] = THEME_NAME
+    (config / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    return config
+
+
+def atomic_write(path: Path, data: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_state(path: Path) -> dict:
+    if not path.exists():
+        raise RuntimeError(f"no capture state at {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def slugify(value: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in value.strip())
+    cleaned = cleaned.strip("-._")
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "-")
+    return cleaned or "terminal-demo"
+
+
+def safe_rmtree(path: Path):
+    if not path:
+        return
+    path = path.resolve()
+    guard = Path(tempfile.gettempdir()).resolve()
+    try:
+        if path.name.startswith("tern-demo-") and (guard in path.parents or path.parent == guard):
+            shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def window_alive(ep: Path) -> bool:
+    try:
+        return bool(ctl(ep, "state", timeout=3).get("ok"))
+    except Exception:
+        return False
+
+
+def probe_duration(ffmpeg: str, path: Path) -> float:
+    ffprobe = shutil.which("ffprobe") or str(Path(ffmpeg).with_name("ffprobe"))
+    proc = run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+        check=False,
+    )
+    try:
+        return float((proc.stdout or "").strip().splitlines()[0])
+    except Exception:
+        return 0.0
+
+
+def cmd_check(args) -> int:
+    details = {"ok": False, "missing": []}
+    try:
+        tern = find_tern()
+        details["tern"] = tern
+        proc = run([tern, "--version"], check=False)
+        details["version"] = (proc.stdout or proc.stderr or "").strip()
+        help_dev = run([tern, "help", "dev"], check=False).stdout or ""
+        details["session_record"] = "session-record start" in help_dev
+        details["session_replay"] = "session-replay" in help_dev
+        details["film"] = "tern film" in help_dev
+    except Exception as exc:
+        details["missing"].append(str(exc))
+
+    try:
+        ffmpeg = find_ffmpeg()
+        details["ffmpeg"] = ffmpeg
+        proc = run([ffmpeg, "-version"], check=False)
+        first = (proc.stdout or proc.stderr or "").splitlines()
+        details["ffmpeg_version"] = first[0] if first else ""
+        details["ffprobe"] = bool(shutil.which("ffprobe") or Path(ffmpeg).with_name("ffprobe").exists())
+    except Exception as exc:
+        details["missing"].append(str(exc))
+
+    details["nord_asset"] = NORD_ASSET.exists()
+    if not details["nord_asset"]:
+        details["missing"].append(f"missing Nord asset: {NORD_ASSET}")
+
+    details["ok"] = not details["missing"] and bool(
+        details.get("session_record") and details.get("session_replay") and details.get("film")
+    )
+    print(json.dumps(details, indent=2))
+    return 0 if details["ok"] else 1
+
+
+def cmd_start(args) -> int:
+    name = slugify(args.name)
+    out_root = Path(args.out).expanduser().resolve()
+    out_dir = out_root / name
+    cwd = Path(args.cwd).expanduser().resolve()
+    if not cwd.is_dir():
+        raise RuntimeError(f"start directory does not exist: {cwd}")
+    width, height = SIZES[args.size]
+    find_tern()
+    find_ffmpeg()
+
+    state_file = current_state_path()
+    if state_file.exists():
+        try:
+            old = load_state(state_file)
+            if old.get("endpoint") and window_alive(Path(old["endpoint"])):
+                raise RuntimeError(
+                    f"a capture is already active ({old.get('name')}); finish or cancel it first: {state_file}"
+                )
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f"tern-demo-{name}-"))
+    config = seed_config(work)
+    ep = work / "control.sock"
+    rec = work / "recording"
+    log_path = work / "window.log"
+    env = os.environ.copy()
+    env["TERN_CONFIG_DIR"] = str(config)
+    env["TERN_DAEMON_SOCKET"] = str(work / "daemon.sock")
+
+    tern = find_tern()
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            [tern, "--control", str(ep), "--dir", str(cwd)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    warnings: list[str] = []
+    try:
+        state = wait_for_state(ep)
+        if not state.get("ok"):
+            raise RuntimeError("Tern window answered state with ok=false")
+
+        def must(line: str, *, optional: bool = False):
+            reply = ctl(ep, line)
+            if not reply.get("ok"):
+                message = f"ctl {line!r} failed: {reply.get('error')}"
+                if optional:
+                    warnings.append(message)
+                else:
+                    raise RuntimeError(message)
+            return reply
+
+        must("appearance dark", optional=True)
+        try:
+            must(f'theme dark "{THEME_NAME}"', optional=True)
+        except Exception as exc:
+            warnings.append(str(exc))
+
+        # Clear startup noise before the recording starts. Wait for the prompt
+        # first so setup commands do not block on the window's first settle.
+        if wait_for_prompt(ep, 10):
+            ctl(ep, 'type "clear"')
+            ctl(ep, "key Enter")
+            wait_for_prompt(ep, 5)
+            time.sleep(0.25)
+        must(f'rename {json.dumps(name)}', optional=True)
+
+        start_reply = must(f"session-record start {shlex.quote(str(rec))}")
+        if not rec.exists():
+            raise RuntimeError("Tern reported recording start but the recording directory is missing")
+
+        state_data = {
+            "version": 1,
+            "name": name,
+            "out_dir": str(out_dir),
+            "width": width,
+            "height": height,
+            "cwd": str(cwd),
+            "work": str(work),
+            "config": str(config),
+            "endpoint": str(ep),
+            "window_pid": proc.pid,
+            "recording_dir": str(rec),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "warnings": warnings,
+        }
+        atomic_write(work / "state.json", state_data)
+        atomic_write(state_file, state_data)
+    except Exception:
+        try:
+            ctl(ep, "session-record stop", timeout=10)
+        except Exception:
+            pass
+        try:
+            ctl(ep, "quit", timeout=5)
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except Exception:
+                pass
+        raise
+
+    payload = {
+        "ok": True,
+        "recording": True,
+        "name": name,
+        "state_file": str(state_file),
+        "output_dir": str(out_dir),
+        "size": f"{width}x{height}",
+        "cwd": str(cwd),
+        "window_log": str(log_path),
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Recording is live in the dedicated Tern window '{name}'.")
+        print(f"State: {state_file}")
+        print("Do the demo in that window, then run finish to render the video.")
+    return 0
+
+
+def stop_window(state: dict, warnings: list[str]):
+    ep = Path(state["endpoint"])
+    stop_reply = None
+    try:
+        stop_reply = ctl(ep, "session-record stop", timeout=20)
+        if not stop_reply.get("ok"):
+            warnings.append(f"session-record stop: {stop_reply.get('error')}")
+    except Exception as exc:
+        warnings.append(f"session-record stop: {exc}")
+
+    try:
+        ctl(ep, "quit", timeout=5)
+    except Exception:
+        pass
+    pid = state.get("window_pid")
+    if pid:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except Exception:
+                pass
+    return stop_reply
+
+
+def cmd_cancel(args) -> int:
+    state_path = Path(args.state).expanduser().resolve() if args.state else current_state_path()
+    state = load_state(state_path)
+    warnings: list[str] = []
+    stop_window(state, warnings)
+    work = Path(state.get("work", ""))
+    safe_rmtree(work)
+    out_dir = Path(state.get("out_dir", ""))
+    try:
+        if out_dir.is_dir() and not any(out_dir.iterdir()):
+            out_dir.rmdir()
+    except Exception:
+        pass
+    try:
+        state_path.unlink()
+    except FileNotFoundError:
+        pass
+    payload = {"ok": True, "cancelled": True, "name": state.get("name"), "warnings": warnings}
+    print(json.dumps(payload, indent=2) if args.json else f"Cancelled capture '{state.get('name')}'.")
+    return 0
+
+
+def flatten_plan(plan: dict, width: int, height: int):
+    plan["style"] = "flat"
+    plan["width"] = width
+    plan["height"] = height
+    plan["fps"] = FPS
+    take = plan.get("takes", {}).get("main")
+    if not isinstance(take, dict):
+        raise RuntimeError("film plan has no main take")
+    take["width"] = width
+    take["height"] = height
+    take["scale"] = 1
+    for shot in plan.get("shots", []):
+        shot["camera"] = [
+            {
+                "beat": 0.0,
+                "target": "window",
+                "follow": False,
+                "look": None,
+                "focus": None,
+                "zoom": None,
+                "pitch": 0.0,
+                "yaw": 0.0,
+                "roll": 0.0,
+                "aperture": 0.0,
+                "ambient": 1.0,
+                "dim": 1.0,
+                "ease": "inout",
+                "padding": 0.0,
+                "z": 0.0,
+            }
+        ]
+        shot["lifts"] = []
+    return take
+
+
+def cmd_finish(args) -> int:
+    state_path = Path(args.state).expanduser().resolve() if args.state else current_state_path()
+    state = load_state(state_path)
+    work = Path(state["work"])
+    rec = Path(state["recording_dir"])
+    out_dir = Path(state["out_dir"])
+    name = state["name"]
+    width, height = int(state["width"]), int(state["height"])
+    warnings: list[str] = []
+    tern = find_tern()
+    ffmpeg = find_ffmpeg()
+    stop_window(state, warnings)
+
+    if not (rec / "meta.json").is_file():
+        raise RuntimeError(
+            f"recording was not saved (window may have been closed before stopping): {rec}\n"
+            f"State and logs kept at {work}"
+        )
+
+    film_env = os.environ.copy()
+    film_env["TERN_CONFIG_DIR"] = state["config"]
+    film_cache = work / "film-cache"
+    raw_plan = work / "plan.json"
+    render = run(
+        [tern, "film", str(rec), "--plan", str(raw_plan), "--cache", str(film_cache)],
+        env=film_env,
+        timeout=180,
+        check=False,
+    )
+    if render.returncode != 0 or not raw_plan.exists():
+        detail = (render.stderr or render.stdout or "").strip()
+        raise RuntimeError(f"tern film --plan failed: {detail}\nState and logs kept at {work}")
+
+    plan = json.loads(raw_plan.read_text(encoding="utf-8"))
+    take = flatten_plan(plan, width, height)
+    flat_plan = work / "plan-flat.json"
+    flat_plan.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+
+    raw_video = work / "raw.mp4"
+    render = run(
+        [tern, "film", str(flat_plan), "--out", str(raw_video), "--cache", str(film_cache)],
+        env=film_env,
+        timeout=300,
+        check=False,
+    )
+    if render.returncode != 0 or not raw_video.exists():
+        detail = (render.stderr or render.stdout or "").strip()
+        raise RuntimeError(f"tern film render failed: {detail}\nState and logs kept at {work}")
+
+    events = take.get("events") or []
+    cmd_ats = []
+    for event in events:
+        if str(event.get("cmd") or "").strip():
+            try:
+                cmd_ats.append(float(event.get("at", 0.0)))
+            except Exception:
+                pass
+    bpm = float(plan.get("bpm") or 120.0)
+    beat_seconds = 60.0 / bpm
+    first_s = (min(cmd_ats) if cmd_ats else 0.0) * beat_seconds
+    raw_duration = probe_duration(ffmpeg, raw_video)
+    lead = max(0.0, first_s - 0.35)
+    if raw_duration and lead > raw_duration - 1.0:
+        lead = 0.0
+
+    video = out_dir / f"{name}.mp4"
+    encode = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    if lead > 0.05:
+        encode += ["-ss", f"{lead:.3f}"]
+    encode += [
+        "-i", str(raw_video),
+        "-an",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(video),
+    ]
+    proc = subprocess.run(encode, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not video.exists():
+        raise RuntimeError(f"ffmpeg encode failed: {(proc.stderr or '').strip()}\nState and logs kept at {work}")
+
+    poster = out_dir / f"{name}.poster.png"
+    final_duration = probe_duration(ffmpeg, video) or (raw_duration - lead if raw_duration else 0.0)
+    plan_to = float(plan.get("to") or 0.0)
+    poster_time = lead + max(0.0, final_duration * 0.75)
+    poster_beat = poster_time / beat_seconds if beat_seconds else poster_time
+    if plan_to > 0:
+        poster_beat = max(0.0, min(poster_beat, plan_to - 0.05))
+    still = run(
+        [tern, "film", str(flat_plan), "--still", f"{poster_beat:.3f}", "--out", str(poster), "--cache", str(film_cache)],
+        env=film_env,
+        timeout=180,
+        check=False,
+    )
+    if still.returncode != 0 or not poster.exists():
+        warnings.append(f"poster still failed: {(still.stderr or still.stdout or '').strip()}")
+
+    sheet = out_dir / f"{name}.sheet.png"
+    if final_duration > 0.2:
+        rate = 4.0 / max(final_duration, 0.4)
+        sheet_filter = f"fps={rate:.4f},scale=640:-2,tile=2x2:padding=6:margin=6"
+        sheet_proc = subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video),
+             "-vf", sheet_filter, "-frames:v", "1", str(sheet)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if sheet_proc.returncode != 0 or not sheet.exists():
+            warnings.append(f"contact sheet failed: {(sheet_proc.stderr or '').strip()}")
+            sheet = Path("")
+    else:
+        sheet = Path("")
+
+    embed = out_dir / "embed.md"
+    poster_name = poster.name if poster.exists() else ""
+    lines = [
+        f"# {name}",
+        "",
+        f"- Video: [{video.name}]({video.name})",
+    ]
+    if poster.exists():
+        lines.append(f"- Poster: [{poster.name}]({poster.name})")
+    if sheet and sheet.exists():
+        lines.append(f"- Contact sheet: [{sheet.name}]({sheet.name})")
+    lines += [
+        "",
+        f"**{width}×{height} (16:9)** · **{final_duration:.1f}s** · H.264 / yuv420p MP4, no audio.",
+        "",
+        "## Embed",
+        "",
+        "MkDocs / Markdown:",
+        "",
+        "```html",
+        '<video controls width="100%"' + (f' poster="{poster_name}"' if poster_name else "") + ">",
+        f'  <source src="{video.name}" type="video/mp4">',
+        "</video>",
+        "```",
+        "",
+        "Confluence: attach the `.mp4`, then **Insert → Media** and pick it.",
+        "",
+        "Slack: drag the `.mp4` into the message box; it plays inline.",
+        "",
+    ]
+    embed.write_text("\n".join(lines), encoding="utf-8")
+
+    size_bytes = video.stat().st_size
+    # The temp recording holds everything the terminal showed: remove it after rendering.
+    safe_rmtree(work)
+    try:
+        state_path.unlink()
+    except FileNotFoundError:
+        pass
+
+    payload = {
+        "ok": True,
+        "name": name,
+        "video": str(video),
+        "poster": str(poster) if poster.exists() else None,
+        "sheet": str(sheet) if str(sheet) and sheet.exists() else None,
+        "embed": str(embed),
+        "width": width,
+        "height": height,
+        "duration_seconds": round(final_duration, 2),
+        "size_bytes": size_bytes,
+        "lead_trimmed_seconds": round(lead, 2),
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Video: {video} ({width}x{height}, {final_duration:.1f}s, {size_bytes / 1024:.0f} KB)")
+        if poster.exists():
+            print(f"Poster: {poster}")
+        if sheet and sheet.exists():
+            print(f"Sheet: {sheet}")
+        print(f"Embed notes: {embed}")
+        for warning in warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tern-demo", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    check = sub.add_parser("check", help="verify tern, ffmpeg and required Tern features")
+    check.set_defaults(func=cmd_check)
+
+    start = sub.add_parser("start", help="open the capture window and start recording")
+    start.add_argument("--name", required=True, help="demo name (folder and file stem)")
+    start.add_argument("--out", required=True, help="output root folder")
+    start.add_argument("--cwd", default=os.getcwd(), help="start directory for the demo tab")
+    start.add_argument("--size", choices=sorted(SIZES), default="1920x1080")
+    start.add_argument("--json", action="store_true")
+    start.set_defaults(func=cmd_start)
+
+    finish = sub.add_parser("finish", help="stop recording and render artefacts")
+    finish.add_argument("--state", help="state file from start (default: last capture)")
+    finish.add_argument("--json", action="store_true")
+    finish.set_defaults(func=cmd_finish)
+
+    cancel = sub.add_parser("cancel", help="stop and discard the capture")
+    cancel.add_argument("--state", help="state file from start (default: last capture)")
+    cancel.add_argument("--json", action="store_true")
+    cancel.set_defaults(func=cmd_cancel)
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        eprint("interrupted")
+        return 130
+    except Exception as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            eprint(f"error: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
