@@ -4,11 +4,11 @@
   color-scheme: dark;
 
   --tv-bg: #2e3440;
-  --tv-fg: #d8dee9;
-  --tv-cur: #d8dee9;
+  --tv-fg: #e5e9f0;
+  --tv-cur: #e5e9f0;
   --tv-cur-ink: #2e3440;
 
-  --ansi0: #3b4252;
+  --ansi0: #2e3440;
   --ansi1: #bf616a;
   --ansi2: #a3be8c;
   --ansi3: #ebcb8b;
@@ -22,8 +22,8 @@
   --ansi11: #ebcb8b;
   --ansi12: #81a1c1;
   --ansi13: #b48ead;
-  --ansi14: #8fbcbb;
-  --ansi15: #eceff4;
+  --ansi14: #88c0d0;
+  --ansi15: #8fbcbb;
 
   --bg-1: #3b4252;
   --bg-4: #3b4252;

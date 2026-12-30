@@ -57,9 +57,16 @@ first question is answered.
 
    Done when JSON has `"ok": true` and `"recording": true`. Keep its
    `state_file` path for the next steps. The script opens a dedicated Tern
-   window named after `name` (bundled Nord dark theme), clears its shell, and
-   starts `session-record` in that window only. Do not reuse or edit the user's
-   own Tern window.
+   window named after `name` (the user's Tern theme and fonts when set,
+   bundled Nord dark fallback), clears its shell, floats the window in
+   AeroSpace before sizing when AeroSpace is running and manages it, resizes
+   it to exactly the chosen 16:9 size, verifies that size holds, and starts
+   `session-record` in that window only, then confirms the recording's
+   `meta.json` viewport matches. The capture window must match the output
+   size: Tern replays recordings at the recorded viewport, so a mismatch
+   garbles full-screen programs (neovim, splits, tmux). `start` fails instead
+   of recording at a different size. Do not reuse or edit the user's own Tern
+   window.
 
 3. **Ask the user to perform the demo.** Call the question tool again and
    include the exact instruction:
@@ -70,7 +77,10 @@ first question is answered.
 
    Offer: **Done — stop & render** (default) and **Cancel and discard**. While
    the question is open, do nothing else. The user returning to this agent is
-   the stop signal.
+   the stop signal. When AeroSpace or another tiling window manager is
+   running, also tell the user the capture window is floating and must stay
+   at its size — no maximize, fullscreen, zoom, or drag-resize during the
+   demo.
 
 4. **Stop and render.**
    - On **Done — stop & render**:
@@ -88,9 +98,11 @@ first question is answered.
    Done for finish when JSON has `"ok": true` and the returned `video` and
    `poster` paths exist and are non-empty, with `"width"`/`"height"` equal to
    the chosen 16:9 size. The script stops the recording, closes the capture
-   window, renders a flat neutral-camera Nord video, trims the idle lead-in
-   before the first keystroke, writes `<name>.mp4`, `<name>.poster.png`,
-   `<name>.sheet.png`, and `embed.md`, and deletes the temporary recording.
+   window, renders a flat neutral-camera video at the recorded viewport size,
+   applies the recorded theme's base look and font families to the film
+   chrome, trims the idle lead-in before the first keystroke, writes
+   `<name>.mp4`, `<name>.poster.png`, `<name>.sheet.png`, and `embed.md`, and
+   deletes the temporary recording.
 
 5. **Report the result.** Give the user the absolute paths for the video,
    poster, contact sheet, and `embed.md`, plus resolution, duration, and file
@@ -105,6 +117,23 @@ first question is answered.
   screen-recorder.
 - **Another capture is active.** `start` refuses and names its state file;
   finish or cancel that capture first. One capture runs at a time.
+- **Capture window cannot be sized.** `start` reports the observed viewport
+  when the window cannot be set to the chosen size (for example a tiling
+  window manager other than AeroSpace, or a size larger than the display).
+  If it reports a recording that started at a different size, a tiling
+  window manager resized the window after it was floated: keep the window
+  floating in the window manager or pick `1280x720`, then start again; do
+  not record at another size and resize afterwards.
+- **Tiling window manager (AeroSpace).** AeroSpace tiles the capture window
+  after a plain `ctl resize`, so a resize that looked successful can revert
+  right after `session-record` starts; Tern records the window viewport at
+  recording start, and a mismatch fails `finish` when replaying the take.
+  The script prevents this per window: it floats the capture window in
+  AeroSpace (matched by app PID) before sizing, re-checks the size after a
+  short settle, and verifies `recording/meta.json` `window.viewport` right
+  after `session-record start`, failing fast instead of handing over a
+  doomed take. Do not pause AeroSpace globally or edit the user's AeroSpace
+  config: float only the capture window.
 - **Question tool unavailable.** Ask in prose and wait for an explicit answer.
   Never infer "done" or auto-stop after a timeout.
 - **Capture window closed mid-recording.** `finish` reports a missing

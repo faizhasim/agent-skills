@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -170,11 +171,36 @@ def seed_config(work: Path) -> Path:
             shutil.copytree(src_themes, themes, dirs_exist_ok=True)
         except Exception:
             pass
-    # Nord is the house style: keep an existing stylix-nord, otherwise bundle ours.
-    if not (themes / f"{THEME_NAME}.css").exists():
-        shutil.copyfile(NORD_ASSET, themes / f"{THEME_NAME}.css")
+    # Match the user's terminal: keep their dark theme when they set one, and
+    # bundle Nord only when they have none. For the house Nord theme, use the
+    # bundled palette (kept in sync with the user's stylix/WezTerm Nord) instead
+    # of the possibly older copy in their Tern themes directory.
     settings["theme"] = "Dark"
-    settings["theme_dark"] = THEME_NAME
+    theme = settings.get("theme_dark")
+    if not isinstance(theme, str) or not theme.strip():
+        theme = THEME_NAME
+    theme = theme.strip()
+    settings["theme_dark"] = theme
+    if theme == THEME_NAME:
+        target = themes / f"{THEME_NAME}.css"
+        tmp = target.with_name(target.name + ".tmp")
+        shutil.copyfile(NORD_ASSET, tmp)
+        tmp.replace(target)
+    # This window is ephemeral: skip first-run prompts/offers that would block
+    # the control socket while the demo waits for the user.
+    omp_dir = config / "omp"
+    omp_dir.mkdir(parents=True, exist_ok=True)
+    omp_state = omp_dir / "state.json"
+    if not omp_state.exists():
+        omp_state.write_text(
+            json.dumps({"managed": False, "checked": 0, "no_build": False, "offered": True}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    for marker in ("welcomed", "permissions-offered"):
+        try:
+            (config / marker).touch()
+        except OSError:
+            pass
     (config / "settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     return config
 
@@ -266,6 +292,169 @@ def cmd_check(args) -> int:
     return 0 if details["ok"] else 1
 
 
+def viewport_size(ep: Path):
+    try:
+        stats = ctl(ep, "stats", timeout=5)
+    except Exception:
+        return None
+    viewport = stats.get("viewport")
+    if isinstance(viewport, list) and len(viewport) >= 2:
+        try:
+            return float(viewport[0]), float(viewport[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def viewport_matches(ep: Path, width: int, height: int, tolerance: float = 1.5) -> bool:
+    size = viewport_size(ep)
+    return bool(size and abs(size[0] - width) <= tolerance and abs(size[1] - height) <= tolerance)
+
+
+def float_with_aerospace(name: str, warnings: list[str], *, pid: int | None = None) -> bool:
+    """Float the capture window in AeroSpace so tiling cannot resize it later.
+
+    AeroSpace re-applies its tiled layout after a plain window resize, so the
+    window must be floating before it is sized and before recording starts.
+    """
+    exe = shutil.which("aerospace")
+    if not exe:
+        return False
+
+    def find_window():
+        probe = run(
+            [exe, "list-windows", "--all", "--format",
+             "%{window-id}\t%{app-name}\t%{window-title}\t%{app-pid}"],
+            check=False,
+            timeout=10,
+        )
+        if probe.returncode != 0:
+            return None, False
+        for line in (probe.stdout or "").splitlines():
+            parts = line.split("\t")
+            if len(parts) < 4 or parts[1] != "Tern":
+                continue
+            window_id, title, app_pid = parts[0], parts[2], parts[3]
+            if (pid is not None and app_pid == str(pid)) or title == name:
+                return window_id, True
+        return None, True
+
+    window_id = None
+    deadline = time.monotonic() + 3.0
+    while window_id is None:
+        window_id, managed = find_window()
+        if not managed:
+            return False
+        if window_id is not None:
+            break
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.15)
+    reply = run([exe, "layout", "--window-id", str(window_id), "floating"], check=False, timeout=10)
+    if reply.returncode == 0:
+        return True
+    warnings.append(f"aerospace float failed: {(reply.stderr or reply.stdout or '').strip()}")
+    return False
+
+
+def ensure_capture_size(
+    ep: Path, name: str, width: int, height: int, warnings: list[str], *, pid: int | None = None
+):
+    """Make the live capture window's viewport exactly width x height CSS px.
+
+    Tern replays the recording at the take's viewport, so the recording window
+    must match the output size; otherwise full-screen programs (neovim, tmux)
+    redraw against the wrong grid and the film shows garbled rows. A tiling
+    window manager such as AeroSpace can tile the window right after a resize
+    that looked successful, so float it first and verify the size holds.
+    """
+    def try_resize() -> bool:
+        try:
+            ctl(ep, f"resize {width} {height}", timeout=5)
+        except Exception:
+            pass
+        deadline = time.monotonic() + 1.6
+        while time.monotonic() < deadline:
+            if viewport_matches(ep, width, height):
+                # Let a tiling window manager re-apply its layout, then confirm
+                # the size we set is the one that stays.
+                time.sleep(0.35)
+                if viewport_matches(ep, width, height):
+                    return True
+            time.sleep(0.15)
+        return False
+
+    floated = float_with_aerospace(name, warnings, pid=pid)
+    for _ in range(3):
+        if try_resize():
+            return
+        if not floated:
+            floated = float_with_aerospace(name, warnings, pid=pid)
+        time.sleep(0.25)
+    size = viewport_size(ep)
+    observed = f"{size[0]:.0f}x{size[1]:.0f}" if size else "unknown"
+    raise RuntimeError(
+        f"could not size the capture window to {width}x{height} (viewport is {observed}); "
+        "a tiling window manager may be forcing the size. Float the Tern window or choose a "
+        "smaller size, then start again."
+    )
+
+
+def film_theme_look(settings: dict, themes_dir: Path) -> str | None:
+    """Built-in theme look for the film chrome, derived from the user's theme."""
+    name = settings.get("theme_dark") or settings.get("theme")
+    if not isinstance(name, str) or not name.strip():
+        return "dark-nord"
+    name = name.strip()
+    sheet = themes_dir / f"{name}.css"
+    if sheet.is_file():
+        try:
+            text = sheet.read_text(encoding="utf-8", errors="replace")
+            match = re.search(r'@import\s+["\']([^"\']+)["\']', text)
+        except Exception:
+            match = None
+        if match:
+            look = match.group(1).strip()
+            if look:
+                return look
+        return "dark-nord"
+    # No local CSS sheet: the name is one of Tern's built-in themes/looks.
+    return name
+
+
+def film_setup_commands(settings: dict, themes_dir: Path) -> tuple[list[str], str | None]:
+    """Style commands the film replay needs; film restores only sizes/appearance."""
+    commands: list[str] = []
+    look = film_theme_look(settings, themes_dir)
+    theme_command = f"theme dark {json.dumps(look)}" if look else None
+    if theme_command:
+        commands.append(theme_command)
+    for key, command in (
+        ("font_family", "font-family"),
+        ("ui_font", "ui-font"),
+        ("code_font", "code-font"),
+    ):
+        families = settings.get(key)
+        if isinstance(families, str) and families.strip():
+            commands.append(f"{command} {json.dumps(families.strip())}")
+    return commands, theme_command
+
+
+def inject_setup(take: dict, commands: list[str]):
+    setup = take.get("setup")
+    if not isinstance(setup, list):
+        setup = []
+        take["setup"] = setup
+    index = next(
+        (i for i, line in enumerate(setup) if isinstance(line, str) and line.startswith("session-replay")),
+        len(setup),
+    )
+    for command in commands:
+        if command not in setup:
+            setup.insert(index, command)
+            index += 1
+
+
 def cmd_start(args) -> int:
     name = slugify(args.name)
     out_root = Path(args.out).expanduser().resolve()
@@ -293,6 +482,8 @@ def cmd_start(args) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"tern-demo-{name}-"))
     config = seed_config(work)
+    capture_settings = json.loads((config / "settings.json").read_text(encoding="utf-8"))
+    theme_name = capture_settings.get("theme_dark") or THEME_NAME
     ep = work / "control.sock"
     rec = work / "recording"
     log_path = work / "window.log"
@@ -330,7 +521,7 @@ def cmd_start(args) -> int:
 
         must("appearance dark", optional=True)
         try:
-            must(f'theme dark "{THEME_NAME}"', optional=True)
+            must(f"theme dark {json.dumps(theme_name)}", optional=True)
         except Exception as exc:
             warnings.append(str(exc))
 
@@ -341,11 +532,39 @@ def cmd_start(args) -> int:
             ctl(ep, "key Enter")
             wait_for_prompt(ep, 5)
             time.sleep(0.25)
-        must(f'rename {json.dumps(name)}', optional=True)
+        must(f"rename {json.dumps(name)}", optional=True)
+        # Size the window before recording: session-replay re-renders the take
+        # at the recorded viewport, so the capture viewport must equal output.
+        ensure_capture_size(ep, name, width, height, warnings, pid=proc.pid)
 
         start_reply = must(f"session-record start {shlex.quote(str(rec))}")
         if not rec.exists():
             raise RuntimeError("Tern reported recording start but the recording directory is missing")
+
+        # The take keeps the window viewport from the moment recording starts.
+        # Confirm it now instead of discovering a mismatch only at finish.
+        meta_path = rec / "meta.json"
+        recorded = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+            viewport = (meta.get("window") or {}).get("viewport")
+            if isinstance(viewport, list) and len(viewport) >= 2:
+                try:
+                    recorded = (float(viewport[0]), float(viewport[1]))
+                    break
+                except (TypeError, ValueError):
+                    pass
+            time.sleep(0.1)
+        if recorded and (abs(recorded[0] - width) > 2 or abs(recorded[1] - height) > 2):
+            raise RuntimeError(
+                f"recording started at {recorded[0]:g}x{recorded[1]:g} instead of {width}x{height}; "
+                "a tiling window manager resized the capture window. Keep the Tern window floating "
+                "(AeroSpace: `aerospace layout --window-id <id> floating`) and start again."
+            )
 
         state_data = {
             "version": 1,
@@ -353,6 +572,7 @@ def cmd_start(args) -> int:
             "out_dir": str(out_dir),
             "width": width,
             "height": height,
+            "theme": theme_name,
             "cwd": str(cwd),
             "work": str(work),
             "config": str(config),
@@ -454,13 +674,21 @@ def cmd_cancel(args) -> int:
 
 
 def flatten_plan(plan: dict, width: int, height: int):
+    take = plan.get("takes", {}).get("main")
+    if not isinstance(take, dict):
+        raise RuntimeError("film plan has no main take")
+    recorded_w = float(take.get("width") or 0.0)
+    recorded_h = float(take.get("height") or 0.0)
+    if abs(recorded_w - width) > 2 or abs(recorded_h - height) > 2:
+        raise RuntimeError(
+            f"recording window is {recorded_w:g}x{recorded_h:g} but this capture requested "
+            f"{width}x{height}; replaying a terminal at a different grid garbles full-screen "
+            "programs. Start a new capture with the window at the requested size."
+        )
     plan["style"] = "flat"
     plan["width"] = width
     plan["height"] = height
     plan["fps"] = FPS
-    take = plan.get("takes", {}).get("main")
-    if not isinstance(take, dict):
-        raise RuntimeError("film plan has no main take")
     take["width"] = width
     take["height"] = height
     take["scale"] = 1
@@ -523,16 +751,31 @@ def cmd_finish(args) -> int:
 
     plan = json.loads(raw_plan.read_text(encoding="utf-8"))
     take = flatten_plan(plan, width, height)
+    rec_meta = json.loads((rec / "meta.json").read_text(encoding="utf-8"))
+    rec_settings = (rec_meta.get("window") or {}).get("settings") or {}
+    setup_commands, theme_command = film_setup_commands(rec_settings, Path(state["config"]) / "themes")
+    inject_setup(take, setup_commands)
     flat_plan = work / "plan-flat.json"
     flat_plan.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
 
     raw_video = work / "raw.mp4"
-    render = run(
-        [tern, "film", str(flat_plan), "--out", str(raw_video), "--cache", str(film_cache)],
-        env=film_env,
-        timeout=300,
-        check=False,
-    )
+
+    def render_flat():
+        return run(
+            [tern, "film", str(flat_plan), "--out", str(raw_video), "--cache", str(film_cache)],
+            env=film_env,
+            timeout=300,
+            check=False,
+        )
+
+    render = render_flat()
+    if (render.returncode != 0 or not raw_video.exists()) and theme_command:
+        detail = (render.stderr or render.stdout or "").strip()
+        if "no theme called" in detail:
+            take["setup"] = [line for line in take.get("setup", []) if line != theme_command]
+            flat_plan.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+            warnings.append(f"film chrome theme {theme_command!r} is unavailable; used the default dark theme")
+            render = render_flat()
     if render.returncode != 0 or not raw_video.exists():
         detail = (render.stderr or render.stdout or "").strip()
         raise RuntimeError(f"tern film render failed: {detail}\nState and logs kept at {work}")
