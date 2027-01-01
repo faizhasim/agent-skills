@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Validate skills: one top-level directory per skill with a SKILL.md."""
+"""Validate skills: one directory per skill under skills/, each with a SKILL.md."""
 
 import os
 import re
 import sys
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-SKIP_DIRS = {"scripts", "node_modules"}
+SKILLS_DIR = "skills"
+NON_SKILL_ENTRIES = {SKILLS_DIR, "scripts", "node_modules"}
 
 
 def parse_frontmatter(path):
@@ -48,6 +49,10 @@ def check_skill(dir_path):
     """Return a list of error lines for one skill directory."""
     skill = os.path.basename(dir_path)
     skill_md = os.path.join(dir_path, "SKILL.md")
+    if not os.path.isfile(skill_md):
+        if os.path.isfile(os.path.join(dir_path, "skill.md")):
+            return [f"ERROR {skill}: filename must be SKILL.md"]
+        return [f"ERROR {skill}: missing SKILL.md"]
     if not os.path.getsize(skill_md):
         return [f"ERROR {skill}: SKILL.md is empty"]
     data = parse_frontmatter(skill_md)
@@ -71,21 +76,32 @@ def check_skill(dir_path):
 
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    skills_root = os.path.join(root, SKILLS_DIR)
     errors = []
     checked = 0
+    if not os.path.isdir(skills_root):
+        errors.append((".", f"ERROR .: missing {SKILLS_DIR}/ directory"))
+    else:
+        for entry in sorted(os.listdir(skills_root)):
+            if entry.startswith("."):
+                continue
+            path = os.path.join(skills_root, entry)
+            if not os.path.isdir(path):
+                errors.append((SKILLS_DIR, f"ERROR {SKILLS_DIR}/{entry}: expected a skill directory"))
+                continue
+            checked += 1
+            errors.extend((f"{SKILLS_DIR}/{entry}", line) for line in check_skill(path))
+        if not checked:
+            errors.append((".", f"ERROR .: no skills found in {SKILLS_DIR}/"))
     for entry in sorted(os.listdir(root)):
+        if entry.startswith(".") or entry in NON_SKILL_ENTRIES:
+            continue
         path = os.path.join(root, entry)
         if os.path.isfile(path):
-            if entry.lower() == "skill.md" and entry != "SKILL.md":
-                errors.append((entry, f"ERROR {entry}: filename must be SKILL.md"))
-            continue
-        if entry.startswith(".") or entry in SKIP_DIRS:
-            continue
-        if os.path.isfile(os.path.join(path, "SKILL.md")):
-            checked += 1
-            errors.extend((entry, line) for line in check_skill(path))
-    if not checked:
-        errors.append((".", "ERROR .: no skills found (no top-level directory has SKILL.md)"))
+            if entry.lower() == "skill.md":
+                errors.append((entry, f"ERROR {entry}: skills must live in {SKILLS_DIR}/<name>/SKILL.md"))
+        elif os.path.isdir(path) and os.path.isfile(os.path.join(path, "SKILL.md")):
+            errors.append((entry, f"ERROR {entry}: skill directory must live in {SKILLS_DIR}/"))
     for _, line in sorted(errors, key=lambda item: item[0]):
         print(line, file=sys.stderr)
     print(f"checked {checked} skill(s)")

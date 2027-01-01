@@ -9,6 +9,7 @@ pnpm dlx skills add faizhasim/agent-skills --skill liteparse -g -y --agent openc
 ```
 
 Each skill is installed by name, so repeat the command with a different `--skill` for each one.
+`skills/` is the standard discovery directory for the `skills` CLI and [skills.sh](https://skills.sh), so the same path works whether you install by name or browse the repository.
 
 `setup-post-nix.sh skills` installs whatever `scripts/agent-skills.tsv` declares.
 
@@ -22,7 +23,7 @@ Each skill is installed by name, so repeat the command with a different `--skill
 ## Repository layout
 
 ```
-<skill>/SKILL.md              one directory per skill, at the repository root
+skills/<skill>/SKILL.md       one directory per skill, under `skills/`
 scripts/validate-skills.py    frontmatter and layout check
 .github/workflows/validate.yml
 .github/ISSUE_TEMPLATE/      skill request and skill bug forms
@@ -32,7 +33,7 @@ LICENSE
 
 ## Adding a skill
 
-Create `my-skill/SKILL.md`; the directory name must equal the frontmatter `name`.
+Create `skills/my-skill/SKILL.md`; the directory name must equal the frontmatter `name`.
 `name` is lowercase and hyphenated, `description` is the trigger text — what the skill does and when to use it.
 Run `python3 scripts/validate-skills.py` before you push.
 The full contract, commit convention and review expectations are in [CONTRIBUTING.md](CONTRIBUTING.md).

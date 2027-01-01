@@ -2,7 +2,7 @@
 
 ## Skill contract
 
-One directory per skill at the repository root: `my-skill/SKILL.md`. No per-skill README, no shared code between skills.
+One directory per skill under `skills/`: `skills/my-skill/SKILL.md`. That is the standard layout discovered by the `skills` CLI and skills.sh; keep it flat unless categories are needed. No per-skill README, no shared code between skills.
 
 Frontmatter:
 

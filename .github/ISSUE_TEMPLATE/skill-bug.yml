@@ -14,6 +14,7 @@ body:
       description: The skill involved. Pick `other` if it is not listed, and name it under "What happened".
       options:
         - liteparse
+        - tern-demo-video
         - other
     validations:
       required: true
