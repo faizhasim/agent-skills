@@ -4,7 +4,7 @@
 Subcommands:
     check                         verify tern / ffmpeg / needed Tern verbs
     start --name NAME ...         open an isolated Tern window and start recording
-    finish --state FILE           stop, render MP4 + poster + contact sheet + embed.md
+    finish --state FILE           stop, render WebP (default) / MP4 / GIF + poster + contact sheet + embed.md
     cancel --state FILE           stop and discard an in-progress capture
 """
 
@@ -30,6 +30,47 @@ NORD_ASSET = SKILL_ROOT / "assets" / "nord.css"
 THEME_NAME = "stylix-nord"
 SIZES = {"1920x1080": (1920, 1080), "1280x720": (1280, 720)}
 FPS = 30
+MEDIA_FORMATS = ("webp", "mp4", "gif")
+DEFAULT_FORMAT = "webp"
+ANIMATED_FPS = 15
+ANIMATED_MAX_WIDTH = 1280
+
+
+def parse_formats(value) -> list[str]:
+    """Normalize a format string/list into canonical MEDIA_FORMATS order."""
+    if isinstance(value, str):
+        raw = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raise RuntimeError(
+            f"unsupported format value {value!r}; expected webp, mp4, gif, all, or a comma-separated list"
+        )
+    tokens = [str(token).strip().lower() for token in raw]
+    if not tokens or any(not token for token in tokens):
+        raise RuntimeError(
+            f"empty output format in {value!r}; expected webp, mp4, gif, all, or a comma-separated list"
+        )
+    requested: set[str] = set()
+    for token in tokens:
+        if token == "all":
+            requested.update(MEDIA_FORMATS)
+        elif token in MEDIA_FORMATS:
+            requested.add(token)
+        else:
+            raise RuntimeError(
+                f"unknown output format {token!r}; expected webp, mp4, gif, all, or a comma-separated list"
+            )
+    return [fmt for fmt in MEDIA_FORMATS if fmt in requested]
+
+
+def ffmpeg_has_webp_anim(ffmpeg: str) -> bool:
+    try:
+        proc = run([ffmpeg, "-hide_banner", "-encoders"], check=False, timeout=30)
+    except Exception:
+        return False
+    output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    return bool(re.search(r"\blibwebp_anim\b", output))
 
 
 def eprint(*args):
@@ -271,6 +312,7 @@ def cmd_check(args) -> int:
     except Exception as exc:
         details["missing"].append(str(exc))
 
+    details["webp_encoder"] = False
     try:
         ffmpeg = find_ffmpeg()
         details["ffmpeg"] = ffmpeg
@@ -278,6 +320,12 @@ def cmd_check(args) -> int:
         first = (proc.stdout or proc.stderr or "").splitlines()
         details["ffmpeg_version"] = first[0] if first else ""
         details["ffprobe"] = bool(shutil.which("ffprobe") or Path(ffmpeg).with_name("ffprobe").exists())
+        details["webp_encoder"] = ffmpeg_has_webp_anim(ffmpeg)
+        if not details["webp_encoder"]:
+            details["missing"].append(
+                "ffmpeg lacks the libwebp_anim encoder (needed for WebP); "
+                "install ffmpeg with libwebp or use --format mp4 / --format gif"
+            )
     except Exception as exc:
         details["missing"].append(str(exc))
 
@@ -455,8 +503,99 @@ def inject_setup(take: dict, commands: list[str]):
             index += 1
 
 
+def animated_dimensions(width: int, height: int) -> tuple[int, int]:
+    """Animated image size: at most ANIMATED_MAX_WIDTH wide, preserving aspect, even height."""
+    out_w = min(int(width), ANIMATED_MAX_WIDTH)
+    if out_w <= 0:
+        return out_w, 0
+    out_h = max(2, int(round(height * out_w / width / 2.0)) * 2)
+    return out_w, out_h
+
+
+def encode_mp4(ffmpeg: str, raw_video: Path, video: Path, lead: float, work: Path) -> None:
+    encode = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    if lead > 0.05:
+        encode += ["-ss", f"{lead:.3f}"]
+    encode += [
+        "-i", str(raw_video),
+        "-an",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(video),
+    ]
+    proc = subprocess.run(encode, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not video.exists():
+        raise RuntimeError(f"ffmpeg encode failed: {(proc.stderr or '').strip()}\nState and logs kept at {work}")
+
+
+def encode_webp(ffmpeg: str, raw_video: Path, webp_path: Path, lead: float, work: Path) -> None:
+    """Animated WebP from the raw film render."""
+    encode = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    if lead > 0.05:
+        encode += ["-ss", f"{lead:.3f}"]
+    vf = f"fps={ANIMATED_FPS},scale='min({ANIMATED_MAX_WIDTH},iw)':-2:flags=lanczos"
+    encode += [
+        "-i", str(raw_video),
+        "-vf", vf,
+        "-an",
+        "-c:v", "libwebp_anim",
+        "-lossless", "0",
+        "-preset", "text",
+        "-quality", "80",
+        "-loop", "0",
+        str(webp_path),
+    ]
+    proc = subprocess.run(
+        encode, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300
+    )
+    if proc.returncode != 0 or not webp_path.exists():
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"ffmpeg WebP encode failed: {detail}\nState and logs kept at {work}")
+
+
+def encode_gif(ffmpeg: str, raw_video: Path, gif_path: Path, lead: float, work: Path) -> None:
+    """Two-pass palettegen/paletteuse GIF from the raw film render."""
+    palette = work / "palette.png"
+    vf = f"fps={ANIMATED_FPS},scale='min({ANIMATED_MAX_WIDTH},iw)':-2:flags=lanczos"
+    prefix = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    if lead > 0.05:
+        prefix += ["-ss", f"{lead:.3f}"]
+
+    palette_cmd = prefix + [
+        "-i", str(raw_video),
+        "-vf", f"{vf},palettegen=max_colors=256:stats_mode=full",
+        str(palette),
+    ]
+    proc = subprocess.run(
+        palette_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300
+    )
+    if proc.returncode != 0 or not palette.exists():
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"ffmpeg GIF palette failed: {detail}\nState and logs kept at {work}")
+
+    gif_cmd = prefix + [
+        "-i", str(raw_video),
+        "-i", str(palette),
+        "-filter_complex",
+        f"{vf}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle",
+        "-an",
+        "-loop", "0",
+        str(gif_path),
+    ]
+    proc = subprocess.run(
+        gif_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300
+    )
+    if proc.returncode != 0 or not gif_path.exists():
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"ffmpeg GIF encode failed: {detail}\nState and logs kept at {work}")
+
+
 def cmd_start(args) -> int:
     name = slugify(args.name)
+    formats = parse_formats(args.format)
     out_root = Path(args.out).expanduser().resolve()
     out_dir = out_root / name
     cwd = Path(args.cwd).expanduser().resolve()
@@ -464,7 +603,12 @@ def cmd_start(args) -> int:
         raise RuntimeError(f"start directory does not exist: {cwd}")
     width, height = SIZES[args.size]
     find_tern()
-    find_ffmpeg()
+    ffmpeg = find_ffmpeg()
+    if "webp" in formats and not ffmpeg_has_webp_anim(ffmpeg):
+        raise RuntimeError(
+            "ffmpeg lacks the libwebp_anim encoder needed for WebP output; "
+            "install ffmpeg with libwebp or use --format mp4 / --format gif"
+        )
 
     state_file = current_state_path()
     if state_file.exists():
@@ -572,6 +716,7 @@ def cmd_start(args) -> int:
             "out_dir": str(out_dir),
             "width": width,
             "height": height,
+            "formats": list(formats),
             "theme": theme_name,
             "cwd": str(cwd),
             "work": str(work),
@@ -607,6 +752,7 @@ def cmd_start(args) -> int:
         "state_file": str(state_file),
         "output_dir": str(out_dir),
         "size": f"{width}x{height}",
+        "formats": list(formats),
         "cwd": str(cwd),
         "window_log": str(log_path),
         "warnings": warnings,
@@ -616,7 +762,7 @@ def cmd_start(args) -> int:
     else:
         print(f"Recording is live in the dedicated Tern window '{name}'.")
         print(f"State: {state_file}")
-        print("Do the demo in that window, then run finish to render the video.")
+        print("Do the demo in that window, then run finish to render the media.")
     return 0
 
 
@@ -796,26 +942,47 @@ def cmd_finish(args) -> int:
     if raw_duration and lead > raw_duration - 1.0:
         lead = 0.0
 
-    video = out_dir / f"{name}.mp4"
-    encode = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
-    if lead > 0.05:
-        encode += ["-ss", f"{lead:.3f}"]
-    encode += [
-        "-i", str(raw_video),
-        "-an",
-        "-c:v", "libx264",
-        "-preset", "medium",
-        "-crf", "18",
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        str(video),
-    ]
-    proc = subprocess.run(encode, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if proc.returncode != 0 or not video.exists():
-        raise RuntimeError(f"ffmpeg encode failed: {(proc.stderr or '').strip()}\nState and logs kept at {work}")
+    if "formats" in state:
+        formats = parse_formats(state["formats"])
+    else:
+        formats = parse_formats(state.get("format", DEFAULT_FORMAT))
+    want_webp = "webp" in formats
+    want_mp4 = "mp4" in formats
+    want_gif = "gif" in formats
+
+    video: Path | None = None
+    if want_mp4:
+        video = out_dir / f"{name}.mp4"
+        encode_mp4(ffmpeg, raw_video, video, lead, work)
+
+    webp: Path | None = None
+    webp_width: int | None = None
+    webp_height: int | None = None
+    if want_webp:
+        webp = out_dir / f"{name}.webp"
+        encode_webp(ffmpeg, raw_video, webp, lead, work)
+        webp_width, webp_height = animated_dimensions(width, height)
+
+    gif: Path | None = None
+    gif_width: int | None = None
+    gif_height: int | None = None
+    if want_gif:
+        gif = out_dir / f"{name}.gif"
+        encode_gif(ffmpeg, raw_video, gif, lead, work)
+        gif_width, gif_height = animated_dimensions(width, height)
 
     poster = out_dir / f"{name}.poster.png"
-    final_duration = probe_duration(ffmpeg, video) or (raw_duration - lead if raw_duration else 0.0)
+    sheet_source = video if video is not None else webp if webp is not None else gif
+    if sheet_source is None:
+        raise RuntimeError(f"no output format selected for {name!r}")
+    final_duration = 0.0
+    for candidate in (video, gif):
+        if candidate is not None:
+            final_duration = probe_duration(ffmpeg, candidate)
+            if final_duration:
+                break
+    if not final_duration and raw_duration:
+        final_duration = max(0.0, raw_duration - lead)
     plan_to = float(plan.get("to") or 0.0)
     poster_time = lead + max(0.0, final_duration * 0.75)
     poster_beat = poster_time / beat_seconds if beat_seconds else poster_time
@@ -835,7 +1002,7 @@ def cmd_finish(args) -> int:
         rate = 4.0 / max(final_duration, 0.4)
         sheet_filter = f"fps={rate:.4f},scale=640:-2,tile=2x2:padding=6:margin=6"
         sheet_proc = subprocess.run(
-            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(video),
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(sheet_source),
              "-vf", sheet_filter, "-frames:v", "1", str(sheet)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
@@ -847,37 +1014,96 @@ def cmd_finish(args) -> int:
 
     embed = out_dir / "embed.md"
     poster_name = poster.name if poster.exists() else ""
-    lines = [
-        f"# {name}",
-        "",
-        f"- Video: [{video.name}]({video.name})",
-    ]
+    media_lines = []
+    if webp is not None:
+        media_lines.append(f"- WebP: [{webp.name}]({webp.name})")
+    if video is not None:
+        media_lines.append(f"- Video: [{video.name}]({video.name})")
+    if gif is not None:
+        media_lines.append(f"- GIF: [{gif.name}]({gif.name})")
+    lines = [f"# {name}", ""] + media_lines
     if poster.exists():
         lines.append(f"- Poster: [{poster.name}]({poster.name})")
     if sheet is not None and sheet.exists():
         lines.append(f"- Contact sheet: [{sheet.name}]({sheet.name})")
-    lines += [
-        "",
-        f"**{width}×{height} (16:9)** · **{final_duration:.1f}s** · H.264 / yuv420p MP4, no audio.",
-        "",
-        "## Embed",
-        "",
-        "MkDocs / Markdown:",
-        "",
-        "```html",
-        '<video controls width="100%"' + (f' poster="{poster_name}"' if poster_name else "") + ">",
-        f'  <source src="{video.name}" type="video/mp4">',
-        "</video>",
-        "```",
-        "",
-        "Confluence: attach the `.mp4`, then **Insert → Media** and pick it.",
-        "",
-        "Slack: drag the `.mp4` into the message box; it plays inline.",
-        "",
-    ]
+
+    specs = []
+    if webp is not None:
+        specs.append(f"WebP {webp_width}×{webp_height} @ {ANIMATED_FPS} fps")
+    if video is not None:
+        specs.append(f"MP4 {width}×{height} H.264 / yuv420p")
+    if gif is not None:
+        specs.append(f"GIF {gif_width}×{gif_height} @ {ANIMATED_FPS} fps")
+    summary = f"**{final_duration:.1f}s** · " + " · ".join(specs) + ", no audio."
+    lines += ["", summary, "", "## Embed", "", "MkDocs / Markdown:", ""]
+
+    snippets: list[tuple[str, list[str]]] = []
+    if webp is not None:
+        snippets.append(("WebP", ["```markdown", f"![{name}]({webp.name})", "```"]))
+    if video is not None:
+        snippets.append(
+            (
+                "Video (MP4)",
+                [
+                    "```html",
+                    '<video controls width="100%"' + (f' poster="{poster_name}"' if poster_name else "") + ">",
+                    f'  <source src="{video.name}" type="video/mp4">',
+                    "</video>",
+                    "```",
+                ],
+            )
+        )
+    if gif is not None:
+        snippets.append(("GIF", ["```markdown", f"![{name}]({gif.name})", "```"]))
+    multi = len(snippets) > 1
+    for index, (label, block) in enumerate(snippets):
+        if index:
+            lines.append("")
+        if multi:
+            lines += [f"{label}:", ""]
+        lines += block
+    lines.append("")
+
+    alternatives = [fmt for fmt in ("mp4", "gif") if fmt in formats]
+    alt_text = " or ".join(f"`.{fmt}`" for fmt in alternatives)
+    conf_lines = []
+    slack_lines = []
+    if webp is not None:
+        conf_lines.append(
+            "Confluence: attach the `.webp`, then **Insert → Image** (or drag it onto the page)."
+        )
+        if alternatives:
+            conf_lines.append(f"If your Confluence does not animate WebP, use the {alt_text} instead.")
+        else:
+            conf_lines.append(
+                "If your Confluence does not animate WebP, re-render with `--format mp4` or `--format gif`."
+            )
+        slack_lines.append("Slack: drag the `.webp` into the message box.")
+        if alternatives:
+            slack_lines.append(f"If your Slack client does not animate WebP, use the {alt_text} instead.")
+        else:
+            slack_lines.append(
+                "If your Slack client does not animate WebP, re-render with `--format mp4` or `--format gif`."
+            )
+    if video is not None:
+        conf_lines.append("Confluence: attach the `.mp4`, then **Insert → Media** and pick it.")
+        slack_lines.append("Slack: drag the `.mp4` into the message box; it plays inline.")
+    if gif is not None:
+        conf_lines.append("Confluence: attach the `.gif`, then **Insert → Image** and pick it.")
+        slack_lines.append("Slack: drag the `.gif` into the message box; it plays inline.")
+    lines += conf_lines + [""] + slack_lines + [""]
     embed.write_text("\n".join(lines), encoding="utf-8")
 
-    size_bytes = video.stat().st_size
+    webp_size_bytes = webp.stat().st_size if webp is not None else None
+    video_size_bytes = video.stat().st_size if video is not None else None
+    gif_size_bytes = gif.stat().st_size if gif is not None else None
+    size_bytes = (
+        webp_size_bytes
+        if webp_size_bytes is not None
+        else video_size_bytes
+        if video_size_bytes is not None
+        else gif_size_bytes
+    )
     # The temp recording holds everything the terminal showed: remove it after rendering.
     safe_rmtree(work)
     try:
@@ -888,7 +1114,15 @@ def cmd_finish(args) -> int:
     payload = {
         "ok": True,
         "name": name,
-        "video": str(video),
+        "formats": formats,
+        "webp": str(webp) if webp is not None else None,
+        "webp_width": webp_width,
+        "webp_height": webp_height,
+        "webp_size_bytes": webp_size_bytes,
+        "video": str(video) if video is not None else None,
+        "gif": str(gif) if gif is not None else None,
+        "gif_width": gif_width,
+        "gif_height": gif_height,
         "poster": str(poster) if poster.exists() else None,
         "sheet": str(sheet) if sheet is not None and sheet.exists() else None,
         "embed": str(embed),
@@ -896,13 +1130,29 @@ def cmd_finish(args) -> int:
         "height": height,
         "duration_seconds": round(final_duration, 2),
         "size_bytes": size_bytes,
+        "video_size_bytes": video_size_bytes,
+        "gif_size_bytes": gif_size_bytes,
         "lead_trimmed_seconds": round(lead, 2),
         "warnings": warnings,
     }
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
-        print(f"Video: {video} ({width}x{height}, {final_duration:.1f}s, {size_bytes / 1024:.0f} KB)")
+        if webp is not None:
+            print(
+                f"WebP: {webp} ({webp_width}x{webp_height}, {ANIMATED_FPS} fps, {final_duration:.1f}s, "
+                f"{(webp_size_bytes or 0) / 1024:.0f} KB)"
+            )
+        if video is not None:
+            print(
+                f"Video: {video} ({width}x{height}, {final_duration:.1f}s, "
+                f"{(video_size_bytes or 0) / 1024:.0f} KB)"
+            )
+        if gif is not None:
+            print(
+                f"GIF: {gif} ({gif_width}x{gif_height}, {ANIMATED_FPS} fps, {final_duration:.1f}s, "
+                f"{(gif_size_bytes or 0) / 1024:.0f} KB)"
+            )
         if poster.exists():
             print(f"Poster: {poster}")
         if sheet is not None and sheet.exists():
@@ -925,6 +1175,11 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--out", required=True, help="output root folder")
     start.add_argument("--cwd", default=os.getcwd(), help="start directory for the demo tab")
     start.add_argument("--size", choices=sorted(SIZES), default="1920x1080")
+    start.add_argument(
+        "--format",
+        default=DEFAULT_FORMAT,
+        help="output format(s): webp (default), mp4, gif, all, or comma-separated e.g. webp,mp4",
+    )
     start.add_argument("--json", action="store_true")
     start.set_defaults(func=cmd_start)
 
